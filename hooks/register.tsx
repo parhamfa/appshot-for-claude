@@ -84,6 +84,7 @@ const s = {
   // When the person last sent this session a message; 0 in a spare.
   talkedAt: 0,
   lastSeen: '',
+  incomplete: new Map<string, number>(),
   isHost: false,
   isPolling: false,
   helperState: 'starting',
@@ -422,13 +423,17 @@ async function poll($: EngineInterface) {
       if (name <= s.lastSeen) continue
       const meta = await readJson<Meta>($, `${captures()}/${name}/meta.json`)
       if (meta === undefined) {
-        const folder = folders.find(entry => entry.name === name)
-        if (folder !== undefined && now - folder.mtimeMs > INCOMPLETE_MS) {
-          s.lastSeen = name // abandoned mid-capture
-          continue
-        }
-        break // still being written
+        // The helper is still at it, or died at it. A listing gives a folder
+        // no time of its own, so the wait counts from this session's first
+        // sight of the folder.
+        const since = s.incomplete.get(name) ?? now
+        s.incomplete.set(name, since)
+        if (now - since <= INCOMPLETE_MS) break // still being written
+        s.incomplete.delete(name)
+        s.lastSeen = name // abandoned mid-capture
+        continue
       }
+      s.incomplete.delete(name)
       s.lastSeen = name
       if (await $.fs.exists(`${captures()}/${name}/done.json`)) continue // already went with a message
       // A helper built before 0.2.0 records no time: its capture ages from now.

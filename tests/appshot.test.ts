@@ -247,8 +247,9 @@ function world(on: On, me = 'ME') {
     for (const [path, file] of files) {
       if (!path.startsWith(`${e.path}/`)) continue
       const [name = '', ...rest] = path.slice(e.path.length + 1).split('/')
-      const mtimeMs = Math.max(kids.get(name)?.mtimeMs ?? 0, file.mtimeMs)
-      kids.set(name, { name, kind: rest.length === 0 ? 'file' : 'dir', size: 0, mtimeMs, isLink: false })
+      // As the engine lists: a file's own time, and none (0) for a folder.
+      const isFile = rest.length === 0
+      kids.set(name, { name, kind: isFile ? 'file' : 'dir', size: 0, mtimeMs: isFile ? file.mtimeMs : 0, isLink: false })
     }
     return { value: [...kids.values()] }
   })
@@ -347,6 +348,23 @@ test('a capture from a helper built before this version still gets a stand-in wh
   expect(w.pastes()).toBe(1)
 })
 
+test('a capture this session first sees half-written is pasted once the helper finishes it', async ($, on) => {
+  const w = world(on)
+  await $.session.start(STARTED)
+  await w.clock.advance(600)
+
+  // The helper has made the folder and is still collecting the window's text.
+  const id = '20261205-172621-772-Chrome'
+  w.put(`${ROOT}/captures/${id}/window.txt`, 'Plans')
+  await w.clock.advance(1_600)
+  expect(w.pastes()).toBe(0)
+
+  const dir = w.capture(id, { target: 'ME' })
+  await w.clock.advance(600)
+  expect(w.json(`${dir}/claim.json`)).toMatchObject({ sessionId: 'ME', as: 'addressed' })
+  expect(w.pastes()).toBe(1)
+})
+
 test('a folder a dying helper left without its capture does not hold up the ones after it', async ($, on) => {
   const w = world(on)
   await $.session.start(STARTED)
@@ -357,7 +375,8 @@ test('a folder a dying helper left without its capture does not hold up the ones
   await w.clock.advance(600)
   expect(w.pastes()).toBe(0) // the first may still be on its way
 
-  await w.clock.advance(10_000)
+  // Ten seconds after this session first saw it, the first is given up.
+  await w.clock.advance(10_600)
   expect(w.pastes()).toBe(1)
   expect(w.json(`${dir}/delivered.json`)).toMatchObject({ as: 'addressed' })
 })
