@@ -2,8 +2,11 @@
 // Mac, then captures the frontmost window (screenshot + accessibility text)
 // into <root>/captures/<id>/ and prints one JSON line per event on stdout.
 //
-// One helper per machine: it holds an flock on <root>/helper.lock and exits
-// with code 3 when another helper already holds it.
+// One helper per machine holds the hotkey: an flock on <root>/helper.lock.
+// Every session starts its own; the ones that find the lock taken wait in line
+// and take over within half a second of the holder going away, so the hotkey
+// outlives the session that happened to host it (the desktop app starts spare
+// sessions and throws them away within seconds).
 //
 // Windows of a --skip-bundle app (Claude itself) are never captured: pressed
 // over one, the hotkey takes the window right behind it instead.
@@ -19,6 +22,7 @@
 //
 // Usage: appshot-helper --root ~/.claude/appshots [--skip-bundle <id>]... [--capture-now [--after-pid <pid>]]
 //        appshot-helper --paste <png> --expect-bundle <id>
+//        appshot-helper --status | --find-composer <bundle id> | --text <pid>
 
 import AppKit
 import ApplicationServices
@@ -40,9 +44,11 @@ var captureNow = false
 var pastePath: String?
 var pasteToken: String?
 // Debug: --text <pid> times the accessibility walk; --status prints the
-// permissions this binary holds.
+// permissions this binary holds; --find-composer <bundle> says whether that
+// app's prompt box can be found, without touching it.
 var debugTextPid: pid_t?
 var debugStatus = false
+var debugFindComposer: String?
 var expectBundle: String?
 // The last regular app activated that is not Claude's own: where ⌘⌘ pressed
 // inside Claude points. --after-pid seeds it, for testing.
@@ -58,6 +64,7 @@ do {
         case "--find-text": pasteToken = args.next()
         case "--text": debugTextPid = args.next().flatMap { pid_t($0) }
         case "--status": debugStatus = true
+        case "--find-composer": debugFindComposer = args.next()
         case "--expect-bundle": expectBundle = args.next()
         case "--skip-bundle": if let value = args.next() { skipBundles.insert(value) }
         case "--after-pid": if let value = args.next().flatMap({ pid_t($0) }) { lastOtherPid = value }
@@ -70,13 +77,23 @@ try? FileManager.default.createDirectory(atPath: capturesDir, withIntermediateDi
 
 // MARK: - Single instance
 
-let isDebug = debugTextPid != nil || debugStatus
+let isDebug = debugTextPid != nil || debugStatus || debugFindComposer != nil
 if !captureNow && pastePath == nil && !isDebug {
     let lockPath = (root as NSString).appendingPathComponent("helper.lock")
     let fd = open(lockPath, O_CREAT | O_RDWR, 0o644)
-    if fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0 {
-        emit(["event": "busy"])
-        exit(3)
+    if fd < 0 {
+        emit(["event": "error", "reason": "no-lock-file"])
+        exit(1)
+    }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        // Another helper holds the hotkey. Wait in line, for as long as the
+        // session that started this one lives.
+        emit(["event": "waiting"])
+        let starter = getppid()
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if getppid() != starter { exit(0) }
+            usleep(500_000)
+        }
     }
     // fd stays open for the life of the process; the lock goes with it.
 }
@@ -477,11 +494,13 @@ func slug(_ s: String) -> String {
     return String(String(mapped).prefix(32)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
 }
 
-func readTarget() -> String? {
+// The session the person last sent a message from, and the app it draws in.
+func readTarget() -> (session: String, bundle: String?)? {
     let path = (root as NSString).appendingPathComponent("active.json")
     guard let data = FileManager.default.contents(atPath: path),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    return obj["sessionId"] as? String
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let session = obj["sessionId"] as? String else { return nil }
+    return (session, obj["bundle"] as? String)
 }
 
 let captureQueue = DispatchQueue(label: "appshot.capture")
@@ -530,11 +549,14 @@ func capture() {
     if hasImage { meta["png"] = png }
     if let bundle = app?.bundleIdentifier { meta["bundleId"] = bundle }
     if let url = text.url { meta["url"] = url }
-    if let target = readTarget() { meta["target"] = target }
+    if let target = readTarget() {
+        meta["target"] = target.session
+        if let bundle = target.bundle { meta["targetBundle"] = bundle }
+    }
 
     if let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
-        // meta.json last: its presence means the capture is complete.
-        try? data.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("meta.json")))
+        // meta.json last, and in one step: its presence means the capture is complete.
+        try? data.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("meta.json")), options: .atomic)
     }
     NSSound(named: "Tink")?.play()
     var event = meta
@@ -561,6 +583,16 @@ if debugStatus {
         "workspaceFrontmost": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-",
     ])
     exit(0)
+}
+if let debugFindComposer {
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: debugFindComposer).first else {
+        emit(["found": false, "reason": "not-running"])
+        exit(1)
+    }
+    let started = Date()
+    let found = focusComposer(of: app, holding: nil, focusing: false)
+    emit(["found": found, "seconds": Date().timeIntervalSince(started)])
+    exit(found ? 0 : 1)
 }
 if let debugTextPid {
     let started = Date()
@@ -597,35 +629,46 @@ func frontmostBundle() -> String? {
 // Focuses the app's composer: the text box whose value holds `token`, or the
 // one labelled "Prompt". A paste lands only where the keyboard focus is, and
 // after a click elsewhere in the window it is not in the composer.
-func focusComposer(of app: NSRunningApplication, holding token: String?) -> Bool {
+func focusComposer(of app: NSRunningApplication, holding token: String?, focusing: Bool = true) -> Bool {
     let ax = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(ax, 0.5)
-    // Electron builds its tree on request.
+    // Electron builds its tree on request, and Claude starts with it off: the
+    // first look after a restart can find the window still empty, so the
+    // search is repeated until the composer shows or the time is up.
     AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    var windows = (attr(ax, "AXWindows") as? [AXUIElement]) ?? []
-    if let focused = attr(ax, "AXFocusedWindow") { windows.insert(focused as! AXUIElement, at: 0) }
+    let deadline = Date().addingTimeInterval(2.0)
 
-    var found: AXUIElement?
-    var nodes = 0
-    let deadline = Date().addingTimeInterval(1.5)
-    func search(_ element: AXUIElement, depth: Int) {
-        guard found == nil, nodes < 20_000, depth < 60, Date() < deadline else { return }
-        nodes += 1
-        AXUIElementSetMessagingTimeout(element, 0.2)
-        let role = stringAttr(element, "AXRole") ?? ""
-        if role == "AXTextArea" || role == "AXTextField" {
-            let value = (attr(element, "AXValue") as? String) ?? ""
-            let label = stringAttr(element, "AXTitle") ?? stringAttr(element, "AXDescription") ?? ""
-            if (token.map { value.contains($0) } ?? false) || label == "Prompt" {
-                found = element
-                return
+    func findComposer() -> AXUIElement? {
+        var windows = (attr(ax, "AXWindows") as? [AXUIElement]) ?? []
+        if let focused = attr(ax, "AXFocusedWindow") { windows.insert(focused as! AXUIElement, at: 0) }
+        var found: AXUIElement?
+        var nodes = 0
+        func search(_ element: AXUIElement, depth: Int) {
+            guard found == nil, nodes < 20_000, depth < 60, Date() < deadline else { return }
+            nodes += 1
+            AXUIElementSetMessagingTimeout(element, 0.2)
+            let role = stringAttr(element, "AXRole") ?? ""
+            if role == "AXTextArea" || role == "AXTextField" {
+                let value = (attr(element, "AXValue") as? String) ?? ""
+                let label = stringAttr(element, "AXTitle") ?? stringAttr(element, "AXDescription") ?? ""
+                if (token.map { value.contains($0) } ?? false) || label == "Prompt" {
+                    found = element
+                    return
+                }
             }
+            for child in (attr(element, "AXChildren") as? [AXUIElement]) ?? [] { search(child, depth: depth + 1) }
         }
-        for child in (attr(element, "AXChildren") as? [AXUIElement]) ?? [] { search(child, depth: depth + 1) }
+        for window in windows where found == nil { search(window, depth: 0) }
+        return found
     }
-    for window in windows where found == nil { search(window, depth: 0) }
-    guard let found else { return false }
-    return AXUIElementSetAttributeValue(found, "AXFocused" as CFString, kCFBooleanTrue) == .success
+
+    while true {
+        if let found = findComposer() {
+            return !focusing || AXUIElementSetAttributeValue(found, "AXFocused" as CFString, kCFBooleanTrue) == .success
+        }
+        if Date() >= deadline { return false }
+        Thread.sleep(forTimeInterval: 0.15)
+    }
 }
 
 var didFocusComposer = false
@@ -734,9 +777,10 @@ NSWorkspace.shared.notificationCenter.addObserver(
 var hasTap = installTap()
 emit(["event": "ready", "accessibility": isTrusted, "screenRecording": canRecord, "hotkey": hasTap])
 
-// Retry the tap until permission is granted; exit if the session that started us is gone.
+// Retry the tap until permission is granted; exit if the session that started
+// us is gone, so a helper waiting in line can take the hotkey over.
 let parent = getppid()
-Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
+Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if getppid() != parent { exit(0) }
     if !hasTap {
         hasTap = installTap()

@@ -17,7 +17,7 @@ You can capture several windows before sending. They all go with your next messa
 ## Requirements
 
 - macOS
-- Claude Code 2.1.288 or newer, in the desktop app or a terminal
+- Claude Code 2.1.335 or newer, in the desktop app or a terminal
 - Xcode Command Line Tools (`xcode-select --install`). The helper is compiled once, on first use.
 
 ## Install
@@ -34,15 +34,19 @@ Then start a new session. The first time it runs, macOS asks you to give Claude 
 - **Accessibility**, for the hotkey and the window text
 - **Screen Recording**, for the screenshot. Restart Claude after granting it.
 
+After updating the plugin, quit and reopen Claude once. Sessions that were already running keep the old version, and so does the hotkey helper, until then.
+
 ## Use
 
 1. Go to the window you want and press both ⌘ keys together.
 2. Claude comes to the front with the screenshot in the prompt box and the capture listed above it.
 3. Type your question and send.
 
-With several sessions open, captures go to the one you last sent a message from. Run `/appshot` in a session to send captures there and to check the helper's status.
+With several sessions open, captures go to the one you last sent a message from. Run `/appshot` in a session to send captures there and to check the helper's status. If that session is no longer running (you closed it, or the app paused it), another running session pastes the screenshot in its place.
 
-In the desktop app, a conversation that hasn't sent its first message yet has no Claude Code process. A capture made while you look at it shows up in the bar of the session you last used. The screenshot still lands in the prompt box in front of you. When you send that conversation's first message with the screenshot in it, within 30 minutes of the capture, the text comes along, and the other session's bar drops it. After that the text stays with the other session.
+In the desktop app the screenshot always lands in the prompt box in front of you, which is not always the conversation the capture went to: you may have switched conversations, or be starting a new one. The text follows the screenshot. Every open conversation lists the capture above its prompt box, as "going with the message that carries its screenshot". Send the message with the screenshot in it, within 30 minutes of the capture, and the text comes along; the other bars drop it. After 30 minutes the text stays with the session the capture went to.
+
+The New session screen may show no bar, because that conversation has no session of its own until its first message. The text still comes with that first message, and a notice says so once it's sent.
 
 ## What Claude receives
 
@@ -70,12 +74,13 @@ Apps that draw their own interface, like Telegram or games, expose almost no tex
 - `helper/appshot-helper.swift` is a small background program. It listens for both ⌘ keys, captures the front window with `screencapture`, reads its accessibility tree, and pastes the screenshot into Claude.
 - `hooks/register.tsx` is the plugin. It starts the helper, picks up captures, draws the bar, and attaches the text when you send.
 
-One helper runs per Mac. It is compiled to `~/.claude/appshots/bin/` on first use. Captures are saved in `~/.claude/appshots/captures/` and deleted after 7 days. Nothing leaves your Mac except what you send to Claude.
+One helper listens for the hotkey per Mac. Every session starts one; the first takes the hotkey and the others wait in line, so the hotkey carries on when the session that held it ends. The helper is compiled to `~/.claude/appshots/bin/` on first use. Captures are saved in `~/.claude/appshots/captures/` and deleted after 7 days. Each running session also keeps a small "still running" file in `~/.claude/appshots/alive/`. Nothing leaves your Mac except what you send to Claude.
 
 ## Limits
 
 - macOS only.
 - In a terminal session the screenshot isn't pasted. Claude opens it from disk instead.
+- The hotkey works while at least one Claude Code session is running. Right after you open the desktop app, before any conversation has started, nothing is listening yet.
 - Pressing ⌘⌘ while Claude is in front captures the app you used before it, but only if that window is visible. With Stage Manager on, it usually isn't.
 - The plugin uses Claude Code's plugin hooks API, which is in early access and may change between releases.
 

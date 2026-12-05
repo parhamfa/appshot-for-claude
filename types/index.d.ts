@@ -14,6 +14,12 @@ export type Appshot = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'appshot-for-claude': { pending: Appshot[]; shown: string | null }
+    'appshot-for-claude': {
+      /** Captures this session received: their text goes with its next message. */
+      pending: Appshot[]
+      /** Captures another session pasted and no message has taken yet: their text goes with the message that carries the screenshot. */
+      elsewhere: Appshot[]
+      shown: string | null
+    }
   }
 }
