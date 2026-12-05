@@ -201,6 +201,11 @@ struct WebRender {
     var lastFrame: CGRect?
     var isInline = false
     var hitLimit = false
+    /// The part of the page that shows on screen. Chromium answers whatever is
+    /// scrolled out of view with a frame flattened onto this rectangle's edge:
+    /// 1 high on the top edge for what is above, 0 high on the bottom edge for
+    /// what is below.
+    var view: CGRect?
     let deadline: Date
     let maxChars: Int
 
@@ -215,8 +220,11 @@ struct WebRender {
 
     mutating func put(_ text: String, at element: AXUIElement?) {
         if let element, let rect = frame(of: element) {
+            // Below the visible part of the page: flattened onto its bottom
+            // edge, with its width kept. It is on the page, so it is kept.
+            let isBelowView = view.map { rect.width >= 1 && rect.height < 1 && abs(rect.minY - $0.maxY) < 2 } ?? false
             // Laid out with no size: hidden (GitHub's permalink anchors, skip links).
-            if rect.width < 1 || rect.height < 1 { return }
+            if (rect.width < 1 || rect.height < 1) && !isBelowView { return }
             if !isInline {
                 if let last = lastFrame, rect.minY >= last.maxY - 2 || rect.maxY <= last.minY + 2 { breakLine() }
                 lastFrame = rect
@@ -250,6 +258,7 @@ struct WebRender {
             if let name = stringAttr(element, "AXDescription") ?? stringAttr(element, "AXTitle") { put("[image: \(name)]", at: element) }
         case "AXLink":
             var inner = WebRender(deadline: deadline, maxChars: 4000)
+            inner.view = view
             inner.isInline = true
             inner.renderChildren(of: element)
             let text = inner.out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -332,6 +341,7 @@ struct TextWalk {
         if described.role == "AXWebArea" && !described.hasValue {
             // The page as text, in place of its thousands of nodes.
             var page = WebRender(deadline: deadline, maxChars: max(1000, maxChars - chars))
+            page.view = frame(of: element)
             page.renderChildren(of: element)
             nodes += page.nodes
             let value = page.out.trimmingCharacters(in: .whitespacesAndNewlines)
